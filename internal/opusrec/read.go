@@ -50,6 +50,12 @@ func Decode(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return DecodeBody(data)
+}
+
+// DecodeBody — то же для звука в памяти: так читается запись, пришедшая телом
+// запроса, и так оценивается её громкость до отправки в сервис (#8550).
+func DecodeBody(data []byte) ([]byte, error) {
 	packets, err := oggopus.Packets(data)
 	if err != nil {
 		return nil, err

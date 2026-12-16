@@ -51,6 +51,10 @@ type Remote struct {
 	// смотрит на пустое поле, и «ничего не происходит» он прочитает как поломку.
 	// Зовётся перед каждой задержкой: сколько ждать и какая это попытка.
 	OnWait func(wait time.Duration, attempt int)
+	// OnSilence — кому сказать, что запись не отправлена, потому что в ней нет
+	// речи: пустой микрофон, два тапа по клавише, шум без слов. Тот же журнал,
+	// что у OnWait; nil — говорить некому.
+	OnSilence func(level float64, undecoded string)
 }
 
 // OpenAICompatible — сервис по сети: чужой провайдер, вписанный человеком.
@@ -59,7 +63,9 @@ type OpenAICompatible struct{ Remote }
 // NewOpenAICompatible — способ «сервис по сети».
 func NewOpenAICompatible(where Remote) *OpenAICompatible {
 	if where.Wait <= 0 {
-		where.Wait = 3 * time.Minute
+		// Решение владельца 16.12: полминуты на разбор, а не три минуты ожидания
+		// мёртвого роутера. Длинная запись удлиняет срок в WaitForAudio.
+		where.Wait = CloudWait
 	}
 	if where.Language == "" {
 		where.Language = "ru"
@@ -116,7 +122,7 @@ func (o *OpenAICompatible) TextWithPrompt(ctx context.Context, path, tail string
 	}
 	return transcribeFile(ctx, transcribeOptions{
 		URL: o.URL, Key: o.Key, Model: o.Model, Language: o.Language,
-		Prompt: prompt, Wait: o.Wait, HTTP: o.HTTP, OnWait: o.OnWait,
+		Prompt: prompt, Wait: o.Wait, HTTP: o.HTTP, OnWait: o.OnWait, OnSilence: o.OnSilence,
 	}, path)
 }
 
@@ -155,6 +161,9 @@ type transcribeOptions struct {
 	Wait                              time.Duration
 	HTTP                              *http.Client
 	OnWait                            func(wait time.Duration, attempt int)
+	// OnSilence говорит, почему запись не отправлена: громкость и, если она не
+	// посчитана, причина. nil — говорить некому.
+	OnSilence func(level float64, undecoded string)
 }
 
 // transcribeFile — разобрать файл записи клиентом ядра с повторами.
@@ -166,6 +175,16 @@ func transcribeFile(ctx context.Context, options transcribeOptions, path string)
 	audio, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("открыть запись: %w", err)
+	}
+	// Тишина не уходит в сервис вовсе: whisper на ней выдумывает текст
+	// (#8550), а запрос всё равно платный. Оценка — по уже существующему
+	// декодеру (pcmaudio.go); что не посчитать, то отправляется.
+	judgment := CheckSilence(path)
+	if options.OnSilence != nil && (judgment.Silent || judgment.Undecoded != "") {
+		options.OnSilence(judgment.Level, judgment.Undecoded)
+	}
+	if judgment.Silent {
+		return "", errSilent
 	}
 	client, err := core.New(core.Config{
 		BaseURL: options.URL,
@@ -188,10 +207,9 @@ func transcribeFile(ctx context.Context, options transcribeOptions, path string)
 		Temperature: RecognitionTemperature,
 	}
 
-	wait := options.Wait
-	if wait <= 0 {
-		wait = 3 * time.Minute
-	}
+	// Один срок на весь разбор, включая ожидание 429. Для записи длиннее трёх
+	// минут он растёт на десять секунд за каждую лишнюю минуту звука.
+	wait := WaitForAudio(audio, options.Wait)
 	deadlineCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	deadline, _ := deadlineCtx.Deadline()
@@ -205,6 +223,11 @@ func transcribeFile(ctx context.Context, options transcribeOptions, path string)
 	for attempt := 1; ; attempt++ {
 		id := nextRequestID()
 		result, err := client.Transcribe(withRequestID(deadlineCtx, id), ask)
+		// Метки запроса забираем на любом исходе: иначе после отмены или
+		// удачи в карте останется чужой след, и следующий запрос с тем же id
+		// мог бы получить не свою причину.
+		headers := takeHeaders(id)
+		disconnected := takeDisconnected(id)
 		if err == nil {
 			return resultText(result), nil
 		}
@@ -212,14 +235,15 @@ func transcribeFile(ctx context.Context, options transcribeOptions, path string)
 			// Отменили (человек закрыл окно, служба гасится) — не повторяем.
 			return "", ctx.Err()
 		}
-		headers := takeHeaders(id)
 		// Повторяем здесь только предел частоты: сам по себе он пройдёт за
 		// секунды, и ждать его в поле, куда человек только что продиктовал,
 		// лучше, чем заставлять его нажимать «ещё раз». Прочие транзиентные
 		// отказы (5xx, таймаут, срыв сети) — дело строки истории со своим
 		// расписанием (localdict/retry.go), и здесь мы их не ждём.
 		if classifyCode(err) != core.CodeRateLimited {
-			return "", attachRetryAfter(err, headers)
+			// Слово отказа обязано различать «не связались» и «не ответили»:
+			// первое чинится сетью или прокси, второе — ожиданием сервиса.
+			return "", attachRetryAfter(wrapTimeout(err, disconnected, wait), headers)
 		}
 		if attempt >= rateLimitAttempts {
 			return "", failedRefusal(err, failed, "попыток переждать предел больше нет")

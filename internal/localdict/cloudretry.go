@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/providercfg"
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/speech"
 )
 
 // ПОВТОР ОБЛАЧНОГО РАЗБОРА ПОСЛЕДНЕГО КУСКА.
@@ -25,20 +26,22 @@ import (
 // cloudRetryPauses — паузы между попытками: попытка, 1 с, попытка, 3 с, попытка.
 var cloudRetryPauses = []time.Duration{time.Second, 3 * time.Second}
 
-// cloudRetryBudget — общий срок всех попыток разбора одной записи.
-const cloudRetryBudget = 30 * time.Second
+// cloudRetryBudget — общий срок всех попыток разбора одной записи. Ровно тот
+// же, что у самого облачного запроса: повторы не должны держать плашку в
+// «обработке» дольше, чем живёт разбор (решение владельца 16.12).
+const cloudRetryBudget = speech.CloudWaitBase
 
 // cloudRetryPoll — как часто пауза между попытками проверяет отмену человеком.
 const cloudRetryPoll = 50 * time.Millisecond
 
 // retryableCloud — стоит ли повторять разбор после такого отказа. Повтор не
 // поможет, если сервис отказал по существу: ключ не принят, ответ пуст, запись
-// пропала, облако не настроено.
+// пропала, в записи тишина, облако не настроено.
 func retryableCloud(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errCloudEmpty) || errors.Is(err, errAudioNotFound) {
+	if errors.Is(err, errCloudEmpty) || errors.Is(err, errAudioNotFound) || errors.Is(err, errSpeechSilent) {
 		return false
 	}
 	var cloud *cloudError
@@ -115,7 +118,13 @@ func waitCloudRetry(ctx context.Context, cancelled func() bool, pause time.Durat
 // recognizeTailWithRetry разбирает кусок диктовки облаком с повторами и пишет
 // журнал по каждой попытке.
 func (a *App) recognizeTailWithRetry(session *recordingSession, path, prompt string) (string, error) {
-	return retryCloudTail(a.ctx, session.cancelled.Load, cloudRetryPauses, cloudRetryBudget,
+	// Срок берётся из того же правила, что и у запроса: длинную запись не
+	// обрываем, но и повторы не держат processing после его истечения.
+	budget := speech.WaitForPath(path, speech.CloudWait)
+	if budget <= 0 {
+		budget = cloudRetryBudget
+	}
+	return retryCloudTail(a.ctx, session.cancelled.Load, cloudRetryPauses, budget,
 		func(ctx context.Context) (string, error) {
 			return a.recognizePhraseWithPrompt(ctx, path, prompt)
 		},

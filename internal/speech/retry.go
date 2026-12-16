@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,11 +110,24 @@ func HeaderClient(base *http.Client) *http.Client {
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
-		resp, err := transport.RoundTrip(r)
-		if err == nil && resp != nil {
-			if id := requestID(r.Context()); id != "" {
-				saveHeaders(id, resp.Header.Clone())
+		// Срок «связь» и срок «ответ» — разные беды. Отмечаем, дошло ли до
+		// соединения: httptrace.GotConn срабатывает и для повторно взятого
+		// соединения, и после рукопожатия TLS. Свой trace на каждый запрос —
+		// клиент общий, запросы идут параллельно.
+		id := requestID(r.Context())
+		connected := &atomic.Bool{}
+		if id != "" {
+			trace := &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 			}
+			r = r.Clone(httptrace.WithClientTrace(r.Context(), trace))
+		}
+		resp, err := transport.RoundTrip(r)
+		if id != "" && !connected.Load() {
+			markDisconnected(id)
+		}
+		if err == nil && resp != nil && id != "" {
+			saveHeaders(id, resp.Header.Clone())
 		}
 		return resp, err
 	})
@@ -154,6 +168,25 @@ func takeHeaders(id string) http.Header {
 	delete(savedHeaders, id)
 	return header
 }
+
+// markDisconnected/takeDisconnected — след того, что запрос не дотянулся до
+// соединения. Хранится под тем же id, что и заголовки, и забирается один раз:
+// отказ каждого запроса должен объясняться его путём, а не чужим.
+func markDisconnected(id string) {
+	savedHeadersMu.Lock()
+	defer savedHeadersMu.Unlock()
+	disconnected[id] = true
+}
+
+func takeDisconnected(id string) bool {
+	savedHeadersMu.Lock()
+	defer savedHeadersMu.Unlock()
+	seen := disconnected[id]
+	delete(disconnected, id)
+	return seen
+}
+
+var disconnected = map[string]bool{}
 
 // requestIDSeq — номера запросов: id уникален и без участия вызывающего.
 var requestIDSeq atomic.Uint64

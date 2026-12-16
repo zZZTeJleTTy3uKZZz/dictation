@@ -5,34 +5,53 @@
 //
 // Правил настроек здесь нет ни одного: окно спрашивает состояние у ядра на Go и
 // пересылает ему просьбы. Всё, что оно решает само, — как это выглядит.
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'core.dart';
+import 'core_android.dart';
 import 'notes_page.dart';
 import 'overlay.dart';
+import 'platform.dart';
+import 'platform_android.dart';
+import 'root.dart';
 import 'shell.dart';
-import 'dictation.dart';
 
 /// Две роли одной программы: окно настроек и плашка диктовки.
 ///
 /// Разделение по флагу, а не по двум сборкам: вторая программа весила бы столько
 /// же, сколько первая, а показывает три строки.
 void main(List<String> args) {
-  if (args.contains('--dictation')) {
-    runApp(const DictationApp());
-    return;
-  }
-  if (args.contains('--overlay')) {
+  // Плашка диктовки есть только на Windows: на телефоне её заменяют плитка и
+  // плавающий виджет плагина.
+  if (!Platform.isAndroid && args.contains('--overlay')) {
     runApp(const OverlayApp());
     return;
   }
-  // «--notes» открывает окно сразу на заметках: из лотка человек просит
-  // именно их, и заставлять его щёлкать раздел после этого невежливо.
-  runApp(SettingsApp(startAt: args.contains('--notes') ? 0 : 1));
+  // Телефон и Windows берут разное, и это решает запуск, а не экран: на
+  // Windows не заводятся ни канал ядра, ни платформа Android, и в сборку
+  // Windows не попадает пакет плагина.
+  if (Platform.isAndroid) {
+    coreChannel = const MethodChannel(coreChannelName);
+    installAndroid(phonePlatform);
+    runApp(phoneApp());
+    return;
+  }
+  runApp(DictationRoot(
+    screen: startScreenFor(isAndroid: Platform.isAndroid, args: args),
+    // «--notes» открывает окно сразу на заметках: из лотка человек просит
+    // именно их, и заставлять его щёлкать раздел после этого невежливо.
+    startAt: args.contains('--notes') && !Platform.isAndroid ? 0 : 1,
+  ));
 }
 
-class SettingsApp extends StatelessWidget {
-  const SettingsApp({super.key, this.core, this.startAt = 0});
+/// Окно клиента: заметки и настройки записи встреч.
+///
+/// На Android этого окна нет: там единственное окно диктовки (root.dart).
+class ClientApp extends StatelessWidget {
+  const ClientApp({super.key, this.core, this.startAt = 0});
 
   /// startAt — с какого раздела открыть окно.
   final int startAt;
@@ -40,11 +59,11 @@ class SettingsApp extends StatelessWidget {
   /// Ядро приходит извне, чтобы проверки могли подставить своё: иначе окно в
   /// проверке полезло бы запускать настоящий meetdigest-core.exe, которого на
   /// машине сборки нет.
-  final Core? core;
+  final DictationCore? core;
 
   @override
   Widget build(BuildContext context) {
-    final made = core ?? Core.beside();
+    final made = core ?? beginCore();
     return MaterialApp(
       title: 'MeetDigest',
       debugShowCheckedModeBanner: false,
@@ -92,14 +111,14 @@ class SettingsApp extends StatelessWidget {
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, this.core});
 
-  final Core? core;
+  final DictationCore? core;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  late final Core core = widget.core ?? Core.beside();
+  late final DictationCore core = widget.core ?? beginCore();
   Map<String, dynamic>? state;
   String? trouble;
 

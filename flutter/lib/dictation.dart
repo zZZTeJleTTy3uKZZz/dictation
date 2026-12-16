@@ -10,7 +10,11 @@ import 'package:kits_ui/kits_ui.dart';
 
 import 'dictation_ui.dart';
 import 'hotkey_capture.dart';
+import 'core.dart';
+import 'core_android.dart';
 import 'onboarding.dart';
+import 'platform.dart';
+import 'platform_android.dart';
 import 'shell.dart';
 
 /// Ошибка обновления человеку — ровно строка из §4 публичного контракта.
@@ -196,8 +200,12 @@ class DictationClient {
 }
 
 class DictationApp extends StatefulWidget {
-  const DictationApp({super.key, this.client});
+  const DictationApp({super.key, this.client, this.core});
   final DictationClient? client;
+
+  /// Ядро настроек: на телефоне первый запуск проверяет провайдера через него
+  /// (службы диктовки там нет). На Windows null — ведёт служба.
+  final DictationCore? core;
 
   @override
   State<DictationApp> createState() => _DictationAppState();
@@ -225,6 +233,7 @@ class _DictationAppState extends State<DictationApp> {
         : ThemeMode.light,
     home: DictationWindow(
       client: widget.client,
+      core: widget.core,
       onTheme: (value) {
         if (value != dark && mounted) setState(() => dark = value);
       },
@@ -413,9 +422,12 @@ class _HistoryRowDelegate extends SliverPersistentHeaderDelegate {
 }
 
 class DictationWindow extends StatefulWidget {
-  const DictationWindow({super.key, this.client, this.onTheme});
+  const DictationWindow({super.key, this.client, this.onTheme, this.core});
   final DictationClient? client;
   final ValueChanged<bool>? onTheme;
+
+  /// Ядро настроек: на телефоне первый запуск идёт через него (см. onboarding).
+  final DictationCore? core;
 
   @override
   State<DictationWindow> createState() => _DictationWindowState();
@@ -932,11 +944,10 @@ class _DictationWindowState extends State<DictationWindow> {
     final label = audioKeepChoices
         .firstWhere((choice) => choice.days == days)
         .label;
-    return action(
-      '/config',
-      <String, dynamic>{...config, 'audio_keep_days': days},
-      'Срок хранения звука: $label',
-    );
+    return action('/config', <String, dynamic>{
+      ...config,
+      'audio_keep_days': days,
+    }, 'Срок хранения звука: $label');
   }
 
   /// «Очистить сейчас»: та же уборка, что и автоматическая, — сразу, по сроку
@@ -1290,6 +1301,7 @@ class _DictationWindowState extends State<DictationWindow> {
           Expanded(
             child: OnboardingPage(
               client: client,
+              core: widget.core,
               config: config,
               initialHotkey:
                   (view['hotkey'] as String?)?.trim() ?? 'Ctrl+Space',
@@ -1757,9 +1769,8 @@ class _DictationWindowState extends State<DictationWindow> {
         : const <String, dynamic>{};
     final bytes = (figures['recordings_bytes'] as num?)?.toInt() ?? 0;
     final count = (figures['recordings_count'] as num?)?.toInt() ?? 0;
-    final oldest = DateTime.tryParse(
-      figures['oldest_at'] as String? ?? '',
-    )?.toLocal();
+    final oldest = DateTime.tryParse(figures['oldest_at'] as String? ?? '')
+        ?.toLocal();
     final days = (config['audio_keep_days'] as num?)?.toInt() ?? 0;
     return _section('Хранение звука', <Widget>[
       Padding(
@@ -1945,11 +1956,34 @@ class _DictationWindowState extends State<DictationWindow> {
   Future<void> _configureProvider(Map<String, dynamic> slot) async {
     final result = await showDialog<Map<String, dynamic>>(
       context: context,
-      builder: (_) => _ProviderKeyDialog(client: client, slot: slot),
+      builder: (_) =>
+          _ProviderKeyDialog(client: client, slot: slot, core: _modelsCore()),
     );
     if (result == null || !mounted) return;
     setState(() => settings = result['fresh'] as Map<String, dynamic>);
     lineToast(context, result['said'] as String? ?? '');
+  }
+
+  /// Ядро для списка моделей в диалоге «Своего провайдера».
+  ///
+  /// Правило «какие модели предлагать» и запрос GET /models живут в Go.
+  /// Список ведёт только ядро той системы, что стоит под окном
+  /// (`hasModels` в платформе): у телефона — AAR в той же программе, у
+  /// Windows — программа рядом с окном. Нет ядра или умения — модели
+  /// вписываются руками, как раньше: подсказка не условие работы окна.
+  DictationCore? _modelsCore() {
+    if (widget.core != null) return widget.core;
+    final DictationPlatform platform;
+    try {
+      platform = DictationPlatformScope.of(context);
+    } catch (_) {
+      return null; // система без платформы (проверки): ручной ввод
+    }
+    if (!platform.hasModels) return null;
+    return switch (platform) {
+      PhoneDictationPlatform() => AndroidCore(),
+      _ => Core.beside(),
+    };
   }
 
   /// Значок провайдера по ключу службы. Незнакомый ключ — общий значок
@@ -3572,9 +3606,18 @@ class _PasteLinkDialogState extends State<_PasteLinkDialog> {
 /// диалог открыт. Адрес и модель своего провайдера приходят из `providers`
 /// службы; сам ключ служба наружу не отдаёт никогда.
 class _ProviderKeyDialog extends StatefulWidget {
-  const _ProviderKeyDialog({required this.client, required this.slot});
+  const _ProviderKeyDialog({
+    required this.client,
+    required this.slot,
+    this.core,
+  });
 
   final DictationClient client;
+
+  /// Ядро настроек: список моделей провайдера берётся у него (действие
+  /// `models` — правило в Go). На Windows ядро ищется рядом с службой; нет его
+  /// — поле модели работает как раньше, вводом с руки.
+  final DictationCore? core;
 
   /// Запись `providers` службы: key, title, key_set, url, model, own_url.
   final Map<String, dynamic> slot;
@@ -3591,6 +3634,14 @@ class _ProviderKeyDialogState extends State<_ProviderKeyDialog> {
   bool showKey = false;
   String? error;
   ProviderCheck? check;
+
+  /// Список моделей сервиса и адрес, у которого его спросили: список
+  /// относится к адресу, а не к диалогу. null — ещё не спрашивали или спросить
+  /// нечем; ошибка списка ручной ввод не трогает.
+  ProviderModels? models;
+  String modelsFor = '';
+  bool modelsAsking = false;
+  String? modelsError;
 
   String get _speech => widget.slot['key'] as String? ?? '';
 
@@ -3611,6 +3662,7 @@ class _ProviderKeyDialogState extends State<_ProviderKeyDialog> {
     super.initState();
     url.text = widget.slot['url'] as String? ?? '';
     model.text = widget.slot['model'] as String? ?? '';
+    if (_own) _askModels();
   }
 
   @override
@@ -3641,6 +3693,75 @@ class _ProviderKeyDialogState extends State<_ProviderKeyDialog> {
           : 'Вставьте ключ Groq: без него распознавание через Groq не заработает.';
     }
     return null;
+  }
+
+  /// Поле модели изменили: подсказка под ним («есть в списке» / «нет») должна
+  /// смениться сразу, а не на следующем перестроении по чужой причине.
+  void _modelTyped() => setState(() {});
+
+  /// Список моделей у ядра (действие `models`). Отказ списка — не отказ окна:
+  /// причина встаёт подсказкой, а модель вписывается руками, как и раньше.
+  Future<void> _askModels() async {
+    final core = widget.core;
+    final address = url.text.trim();
+    if (core == null) return;
+    if (address.isNotEmpty && modelsFor == address && models != null) {
+      return; // этот адрес уже спрашивали, и он ответил
+    }
+    if (address.isEmpty) {
+      setState(() {
+        models = null;
+        modelsFor = '';
+        modelsError = 'Впишите адрес — тогда предложу модели этого сервиса.';
+      });
+      return;
+    }
+    setState(() {
+      modelsAsking = true;
+      modelsError = null;
+    });
+    try {
+      final answer = await core.ask('models', address);
+      if (!mounted) return;
+      setState(() {
+        models = ProviderModels.of(answer);
+        modelsFor = address;
+      });
+    } on CoreError catch (failure) {
+      if (mounted) setState(() => modelsError = failure.message);
+    } catch (_) {
+      if (mounted) {
+        setState(() => modelsError = 'Список моделей получить не удалось.');
+      }
+    } finally {
+      if (mounted) setState(() => modelsAsking = false);
+    }
+  }
+
+  /// Подсказка под полем модели: что ею выбрано, что предлагает сервис или
+  /// почему списка нет. Про прокси здесь не говорится никогда: отказ модели —
+  /// это выбор модели, а не сеть (Atlas #8539).
+  String? get _modelHelper {
+    final offered = models?.offered ?? const <String>[];
+    final chosen = model.text.trim();
+    if (chosen.isNotEmpty && offered.contains(chosen)) {
+      return 'Модель выдана этому ключу: есть в списке сервиса.';
+    }
+    if (modelsAsking) return 'Спрашиваю у сервиса, какие модели он предлагает…';
+    if (modelsError != null) {
+      return '${modelsError!} Впишите модель вручную.';
+    }
+    final note = models?.note ?? '';
+    if (note.isNotEmpty) return '$note Впишите модель вручную.';
+    if (offered.isEmpty) {
+      return widget.core == null
+          ? 'Впишите модель вручную: например whisper-large-v3-turbo.'
+          : 'Модель сервис не назвал — впишите её вручную.';
+    }
+    if (chosen.isNotEmpty) {
+      return 'В списке сервиса этой модели нет — проверьте её или выберите ниже.';
+    }
+    return 'Выберите из списка сервиса или впишите вручную.';
   }
 
   /// Ответ службы словами службы; технический текст в поле не выводим.
@@ -3768,9 +3889,34 @@ class _ProviderKeyDialogState extends State<_ProviderKeyDialog> {
                 ),
               ),
             if (_own) ...<Widget>[
-              _field(url, 'Адрес (URL)', hint: 'https://сервер/v1'),
+              _field(
+                url,
+                'Адрес (URL)',
+                hint: 'https://сервер/v1',
+                // Новый адрес — другой сервис и другой список моделей: прежний
+                // к нему не относится. Спрашиваем по уходу из поля, а не на
+                // каждую букву.
+                onDone: () => setState(() => models = null),
+                onLeave: _askModels,
+              ),
               const SizedBox(height: 10),
-              _field(model, 'Модель', hint: 'например whisper-large-v3'),
+              _field(
+                model,
+                'Модель',
+                hint: 'например whisper-large-v3',
+                helper: _modelHelper,
+                onDone: _modelTyped,
+              ),
+              if (_own && modelsAsking) ...<Widget>[
+                const SizedBox(height: 6),
+                LinearProgressIndicator(minHeight: 2),
+              ],
+              if (_own &&
+                  !modelsAsking &&
+                  !(models?.empty ?? true)) ...<Widget>[
+                const SizedBox(height: 8),
+                _modelSuggestions(),
+              ],
               const SizedBox(height: 10),
             ],
             _field(
@@ -3865,6 +4011,35 @@ class _ProviderKeyDialogState extends State<_ProviderKeyDialog> {
     );
   }
 
+  /// Модели, которые сервис назвал сам: нажатие подставляет модель в поле.
+  /// Это подсказка, а не выбор из закрытого набора: поле выше правится руками,
+  /// и модель, которой в списке нет (и которую сервис всё же примет), вписать
+  /// можно всегда.
+  Widget _modelSuggestions() {
+    final tokens = LineTokens.of(context);
+    final offered = (models?.offered ?? const <String>[]).take(8).toList();
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: <Widget>[
+        for (final one in offered)
+          InkWell(
+            key: Key('model-offer-$one'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => setState(() => model.text = one),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                border: Border.all(color: tokens.line),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(one, style: lineText(size: 12, color: tokens.ink)),
+            ),
+          ),
+      ],
+    );
+  }
+
   /// Поле в духе окна: та же рамка и радиус, что у ссылки подключения.
   Widget _field(
     TextEditingController controller,
@@ -3873,40 +4048,51 @@ class _ProviderKeyDialogState extends State<_ProviderKeyDialog> {
     String? helper,
     bool obscure = false,
     Widget? suffix,
+    VoidCallback? onDone,
+    VoidCallback? onLeave,
   }) {
     final tokens = LineTokens.of(context);
-    return TextField(
-      controller: controller,
-      obscureText: obscure,
-      autocorrect: false,
-      enableSuggestions: !obscure,
-      style: lineText(size: 14, color: tokens.ink),
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: hint,
-        helperText: helper,
-        helperStyle: lineText(size: 12, color: tokens.muted),
-        hintStyle: lineText(size: 13, color: tokens.muted),
-        labelStyle: lineText(size: 13, color: tokens.muted),
-        suffixIcon: suffix,
-        filled: true,
-        fillColor: tokens.ground,
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 12,
-          vertical: 12,
-        ),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
-          borderSide: BorderSide(color: tokens.line),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
-          borderSide: BorderSide(color: tokens.line),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
-          borderSide: BorderSide(color: tokens.accent, width: 2),
+    return Focus(
+      // Уход из поля — второй раз спросить список у нового адреса; изменение
+      // текста — забыть прежний список, он к другому сервису.
+      onFocusChange: (inside) {
+        if (!inside) onLeave?.call();
+      },
+      child: TextField(
+        controller: controller,
+        onChanged: onDone == null ? null : (_) => onDone(),
+        onEditingComplete: onDone,
+        obscureText: obscure,
+        autocorrect: false,
+        enableSuggestions: !obscure,
+        style: lineText(size: 14, color: tokens.ink),
+        decoration: InputDecoration(
+          labelText: label,
+          hintText: hint,
+          helperText: helper,
+          helperStyle: lineText(size: 12, color: tokens.muted),
+          hintStyle: lineText(size: 13, color: tokens.muted),
+          labelStyle: lineText(size: 13, color: tokens.muted),
+          suffixIcon: suffix,
+          filled: true,
+          fillColor: tokens.ground,
+          isDense: true,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 12,
+          ),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
+            borderSide: BorderSide(color: tokens.line),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
+            borderSide: BorderSide(color: tokens.line),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
+            borderSide: BorderSide(color: tokens.accent, width: 2),
+          ),
         ),
       ),
     );

@@ -97,6 +97,34 @@ func VerdictOf(kind core.Code) core.Verdict {
 	return guarded(kind)
 }
 
+// ModelNoteForStatus — почему список моделей не пришёл, словами человека.
+//
+// Отказ сервиса на GET /models — тот же словарь, что у проверки ключа: «ключ не
+// принят», «сервис занят», «нет связи» (и тогда прокси — честный совет). Пусто —
+// код ответа не про отказ, и звать человека некуда.
+func ModelNoteForStatus(status int) string {
+	switch {
+	case status == 0:
+		return ""
+	case status == 404:
+		return "У сервиса нет списка моделей: путь /models не найден."
+	case status == 401, status == 403:
+		return KindNote(KindInvalidKey) + " Список моделей без ключа не отдать."
+	case status == 429:
+		return KindNote(KindBusy) + " Список моделей попросите позже."
+	case status >= 500:
+		return "Сервис ответил ошибкой. Список моделей сейчас не отдать — прокси тут не поможет."
+	default:
+		return ""
+	}
+}
+
+// KindNote — последняя фраза вида отказа: причина и совет из словаря ядра.
+func KindNote(kind string) string {
+	verdict := Verdict(kind)
+	return joinSentences(verdict.Reason, verdict.Advice)
+}
+
 // VerdictForStatus — причина по коду ответа, без разбора тела. Так её видит
 // история: тело ответа до неё не доходит, да и не нужно — запись сохранена, и
 // человеку важно знать, чинить ли ключ, ждать или искать сеть.

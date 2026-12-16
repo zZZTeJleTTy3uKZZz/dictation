@@ -20,8 +20,10 @@
 package providercfg
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -107,22 +109,89 @@ func explainProxy(err error) error {
 	return fmt.Errorf("адрес прокси: %w", err)
 }
 
+// Сроки установления связи с сервисом распознавания.
+//
+// Решение владельца 16.12: узел провайдера перестал отвечать, и запись
+// висела в «обработке» минутами. Связь считается установленной только когда
+// готово соединение (и TLS для https); ждать её больше десяти секунд нельзя —
+// иначе человек смотрит на пустое поле и не знает, что запись уже висит без ответа.
+const (
+	// RecognitionConnectTimeout — срок на dial и на рукопожатие TLS.
+	RecognitionConnectTimeout = 10 * time.Second
+	// KeepAlive — обычная поддержка соединения; к сроку связи не относится.
+	recognitionKeepAlive = 30 * time.Second
+)
+
+// ConnectWait — срок установления связи в собираемых клиентах. В проверках
+// подставляется малым, чтобы не ждать настоящие десять секунд на отказ.
+var ConnectWait = RecognitionConnectTimeout
+
 // NewClient — клиент, который ходит через прокси.
 //
-// Пустая настройка — обычный клиент. Ошибка значит, что адрес не разобрать, и
-// тогда запрос лучше не начинать: с молча неверным прокси человек получил бы
-// «нет связи» вместо «в адресе прокси опечатка».
+// Пустая настройка — прямой клиент, но не http.DefaultClient: у него нет срока
+// на соединение, и оборванный роутер держал запись в processing. Оба пути
+// собираются одним transports: через conn.NewTransport, чтобы SOCKS и HTTP(S)
+// не разошлись с ядром, и с нашим сроком вместо его 30 с.
+//
+// Ошибка значит, что адрес не разобрать, и тогда запрос лучше не начинать: с
+// молча неверным прокси человек получил бы «нет связи» вместо «в адресе прокси
+// опечатка».
 func NewClient(p Proxy, timeout time.Duration) (*http.Client, error) {
 	// Ноль значит «без общего срока»: у распознавания срок свой, и он длиннее
-	// любого разумного общего — запись в полчаса разбирается минутами.
-	if p.Empty() {
-		return &http.Client{Timeout: timeout}, nil
-	}
-	transport, err := conn.NewTransport(p.Exit())
+	// любого разумного общего — длинная запись разбирается дольше.
+	transport, err := recognitionTransport(p, timeout)
 	if err != nil {
 		return nil, err
 	}
 	return &http.Client{Transport: transport, Timeout: timeout}, nil
+}
+
+// recognitionTransport — транспорт с десятисекундной связью и для прямого
+// клиента, и для клиента через посредника.
+//
+// Ядро conn.NewTransport ставит 30 с на dial и 15 с на TLS: для диктовки это
+// слишком долго. Переопределяем оба срока здесь, не правя модуль: чужой код
+// общий, и изменить его значило бы изменить поведение всех его вызывающих.
+// SOCKS5 оставляет свой DialContext (иначе адрес назначения разрешался бы не
+// посредником), но ограничивает его тем же сроком через контекст.
+func recognitionTransport(p Proxy, timeout time.Duration) (*http.Transport, error) {
+	exit := ""
+	if !p.Empty() {
+		exit = p.Exit()
+	}
+	transport, err := conn.NewTransport(exit)
+	if err != nil {
+		return nil, err
+	}
+	connect := ConnectWait
+	if connect <= 0 {
+		connect = RecognitionConnectTimeout
+	}
+	if timeout > 0 && timeout < connect {
+		connect = timeout
+	}
+	dialer := &net.Dialer{Timeout: connect, KeepAlive: recognitionKeepAlive}
+	if exit == "" {
+		transport.DialContext = dialer.DialContext
+	} else {
+		where, err := egress.Parse(exit)
+		if err != nil {
+			return nil, err
+		}
+		switch where.Scheme() {
+		case "socks5", "socks5h":
+			through := transport.DialContext
+			transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				ctx, cancel := context.WithTimeout(ctx, connect)
+				defer cancel()
+				return through(ctx, network, address)
+			}
+		default:
+			transport.DialContext = dialer.DialContext
+		}
+	}
+	transport.TLSHandshakeTimeout = connect
+	return transport, nil
 }
 
 // ValidateProxy — проверить адрес посредника, ничего не начиная.

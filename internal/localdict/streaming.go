@@ -333,6 +333,14 @@ func (a *App) streamRecording(session *recordingSession, target Target) {
 					segmentFallback, transcript, finalAudio = true, "", false
 					continue
 				}
+				if errors.Is(err, errSpeechSilent) {
+					// В записи нет речи (#8550): пусто в микрофоне, два тапа по
+					// клавише. Это не отказ: звук в сервис не уходил, повторять
+					// нечего, и строкой ошибки в истории оно быть не должно.
+					// Плашка говорит, что тишина, а не «не вышло».
+					a.completeSession(session, "silence", "", nil)
+					return
+				}
 				if errors.Is(err, errCloudUnavailable) {
 					// Облако не ответило, а местной подмены при выбранном
 					// облаке нет. Фраза встаёт в историю со статусом retrying и

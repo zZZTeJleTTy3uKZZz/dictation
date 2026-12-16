@@ -40,9 +40,12 @@ const (
 	// GroqModel — та модель, которой замеры и делались.
 	GroqModel = "whisper-large-v3"
 
-	groqName        = "Groq (распознавание речи)"
-	transcriptions  = "/audio/transcriptions"
-	cloudKeyTimeout = 3 * time.Minute
+	groqName       = "Groq (распознавание речи)"
+	transcriptions = "/audio/transcriptions"
+	// cloudKeyTimeout — срок разбора у облачного способа. Решение владельца
+	// 16.12: полминуты на запись, а не три минуты на мёртвый узел. Для записи
+	// длиннее трёх минут срок продлевается в WaitForAudio.
+	cloudKeyTimeout = CloudWaitBase
 )
 
 // Cloud — распознавание у облачного сервиса.
@@ -76,6 +79,9 @@ type Cloud struct {
 	// уже отпустил клавишу и смотрит на пустое поле, и «ничего не происходит» он
 	// прочитает как поломку.
 	OnWait func(wait time.Duration, attempt int)
+	// OnSilence — кому сказать, что запись не отправлена: в ней нет речи
+	// (#8550). Громкость и, если не посчитана, причина; nil — некому.
+	OnSilence func(level float64, undecoded string)
 	// HTTP — чем ходить. Пусто — обычный клиент; задано — с прокси человека.
 	HTTP *http.Client
 }

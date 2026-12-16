@@ -62,6 +62,12 @@ const defaultSpeechLanguage = "ru"
 // второй сервис отвечал медленнее, а фразу при отказе и так
 // сохраняет история с автоповтором.
 func cloudOffers(voice *prefs.Voice, onWait func(time.Duration, int), client *http.Client) []speech.Channel {
+	return cloudOffersFor(voice, onWait, nil, client)
+}
+
+// cloudOffersFor — те же способы, но ещё и с вестью о тишине: кому сказать,
+// что запись не отправлена, потому что речи в ней нет (#8550).
+func cloudOffersFor(voice *prefs.Voice, onWait func(time.Duration, int), onSilence func(float64, string), client *http.Client) []speech.Channel {
 	language := ""
 	if voice != nil {
 		language = strings.TrimSpace(voice.SpeechLanguage)
@@ -83,6 +89,7 @@ func cloudOffers(voice *prefs.Voice, onWait func(time.Duration, int), client *ht
 	for _, one := range offers {
 		if cloud, ok := one.(*speech.Cloud); ok {
 			cloud.OnWait = onWait
+			cloud.OnSilence = onSilence
 			cloud.HTTP = client
 		}
 	}
@@ -96,11 +103,16 @@ func cloudOffers(voice *prefs.Voice, onWait func(time.Duration, int), client *ht
 // слышать выбора. Неготовый выбранный способ подменяется рабочим — и об этом
 // пишется в журнал.
 func cloudChannel(voice *prefs.Voice, onWait func(time.Duration, int), onLog func(string, string), client *http.Client) speech.Channel {
+	return cloudChannelFor(voice, onWait, nil, onLog, client)
+}
+
+// cloudChannelFor — то же, с вестью о тишине для журнала диктовки.
+func cloudChannelFor(voice *prefs.Voice, onWait func(time.Duration, int), onSilence func(float64, string), onLog func(string, string), client *http.Client) speech.Channel {
 	chosen := ""
 	if voice != nil {
 		chosen = strings.ToLower(strings.TrimSpace(voice.Speech))
 	}
-	offered := cloudOffers(voice, onWait, client)
+	offered := cloudOffersFor(voice, onWait, onSilence, client)
 	switch chosen {
 	case "groq":
 		// Выбранный облачный способ пробуется первым, остальные — подменой.
@@ -116,7 +128,7 @@ func cloudChannel(voice *prefs.Voice, onWait func(time.Duration, int), onLog fun
 	case "api":
 		// Общий сетевой сервис: адрес и ключ человек вписал сам, и знать их
 		// больше неоткуда.
-		offered = append([]speech.Channel{genericNetwork(voice, onWait, client)}, offered...)
+		offered = append([]speech.Channel{genericNetworkFor(voice, onWait, onSilence, client)}, offered...)
 	default:
 		// Всё остальное — и пустое поле, и старый выбор местной модели — значит
 		// «человек ничего сетевого не называл». Местных моделей в диктовке
@@ -127,7 +139,7 @@ func cloudChannel(voice *prefs.Voice, onWait func(time.Duration, int), onLog fun
 		if voice == nil || strings.TrimSpace(voice.SpeechURL) == "" {
 			break
 		}
-		if one := genericNetwork(voice, onWait, client); one != nil {
+		if one := genericNetworkFor(voice, onWait, onSilence, client); one != nil {
 			offered = append([]speech.Channel{one}, offered...)
 		}
 	}
@@ -135,7 +147,21 @@ func cloudChannel(voice *prefs.Voice, onWait func(time.Duration, int), onLog fun
 }
 
 func (a *App) networkChannel() speech.Channel {
-	return cloudChannel(a.voice(), a.speechWaitLine, a.sessionLog, a.recognitionClient())
+	return cloudChannelFor(a.voice(), a.speechWaitLine, a.silenceLine, a.sessionLog, a.recognitionClient())
+}
+
+// silenceLine — сказать в журнал, что запись не ушла в сервис, потому что речи в
+// ней нет. Причина одна на всю диктовку: человек ничего не говорил, и это не
+// отказ (#8550).
+//
+// Не посчитанная громкость сюда же: такой случай не должен проходить молча — иначе
+// «страховка не сработала» не отличить от «её нет».
+func (a *App) silenceLine(level float64, undecoded string) {
+	if undecoded != "" {
+		a.sessionLog("speech-silence", fmt.Sprintf("judged=false rms=%.4f reason=%q", level, undecoded))
+		return
+	}
+	a.sessionLog("speech-silence", fmt.Sprintf("silent=true rms=%.4f", level))
 }
 
 func (a *App) networkChannelForDictation() speech.Channel {
@@ -199,11 +225,17 @@ func named(offered []speech.Channel, name string) speech.Channel {
 
 // genericNetwork — способ «по сети» с настройками человека.
 func genericNetwork(voice *prefs.Voice, onWait func(time.Duration, int), client *http.Client) speech.Channel {
+	return genericNetworkFor(voice, onWait, nil, client)
+}
+
+// genericNetworkFor — то же, с вестью о тишине.
+func genericNetworkFor(voice *prefs.Voice, onWait func(time.Duration, int), onSilence func(float64, string), client *http.Client) speech.Channel {
 	if voice == nil || strings.TrimSpace(voice.SpeechURL) == "" {
 		return nil
 	}
 	where := speech.RemoteFromVoice(voice)
 	where.OnWait = onWait
+	where.OnSilence = onSilence
 	where.HTTP = client
 	return speech.NewOpenAICompatible(where)
 }
@@ -240,6 +272,11 @@ func cloudTrouble(err error) (short, full string) {
 	if err == nil {
 		return "облако не настроено", "Облако не настроено: не вписан ключ или адрес сервиса."
 	}
+	// Наши сроки называются раньше кодов ядра: у ядра и обрыв, и таймаут ответа
+	// — один код timeout, а человеку надо знать, чинить сеть или ждать сервис.
+	if short, full, ok := speech.TimeoutReason(err); ok {
+		return short, full
+	}
 	// Сервис ОТВЕТИЛ ошибкой (5xx и прочие ответы) — это не «нет связи»: сеть
 	// человека тут ни при чём, и совет «проверьте интернет» увёл бы чинить не то.
 	// Проверяется ДО вида: у кода ядра «недоступность» одна на 5xx и на срыв
@@ -248,6 +285,14 @@ func cloudTrouble(err error) (short, full string) {
 	if errors.As(err, &failed) && failed.Status >= 500 {
 		return providercfg.Verdict(providercfg.KindServer).Reason,
 			"Облако ответило ошибкой (" + shortReason(err) + "). Запись сохранена и будет повторена."
+	}
+	// Модель — раньше вида «сервис отказал»: тело ответа (gate_forbidden) до
+	// словаря не доходит, а вид ядра на выпущенном v0.1.1 у такого 403 — «из
+	// этой сети» или «непонятный ответ» (Atlas #8539). Модель строки истории
+	// известна из настроек, и называть её здесь не нужно: человек её выбирал.
+	if providercfg.ModelDenied(err) {
+		verdict := providercfg.Verdict(providercfg.KindModel)
+		return verdict.Reason, "Облако отказало: " + verdict.Reason + ". Выберите другую модель в настройках — запись сохранена."
 	}
 	switch providercfg.KindOfCode(classifyRefusal(err)) {
 	case providercfg.KindInvalidKey:
@@ -485,14 +530,26 @@ func shortReason(err error) string {
 // такой ответ незачем, он повторится и вернёт то же самое.
 var errCloudEmpty = errors.New("сервис распознавания вернул пустой ответ")
 
-// networkText — разобрать запись облачным способом. ok=false — разбирать местной
-// моделью.
-func (a *App) networkText(ctx context.Context, audio string) (Recognition, bool) {
+// errSpeechSilent — в записи нет речи, и в сервис она не уходила (#8550).
+//
+// Не отказ связи и не пустой ответ сервиса: разбирать было нечего, платить и
+// повторять не за что. Решение принимает оценка громкости (speech.CheckSilence)
+// до запроса, потому что whisper на тишине выдумывает текст («Продолжение
+// следует...» на эмуляторе телефона).
+var errSpeechSilent = errors.New("Тишина — нечего вставить")
+
+// networkText — разобрать запись облачным способом. ok=false — разбирать
+// другим способом; empty=true — записи нечего распознавать (тишина): это
+// не отказ, и строкой ошибки с повтором такой итог быть не должен.
+func (a *App) networkText(ctx context.Context, audio string) (Recognition, bool, bool) {
 	result, err, attempted := a.networkAttempt(ctx, audio)
-	if !attempted || err != nil {
-		return Recognition{}, false
+	if errors.Is(err, errSpeechSilent) {
+		return Recognition{}, false, true
 	}
-	return result, true
+	if !attempted || err != nil {
+		return Recognition{}, false, false
+	}
+	return result, true, false
 }
 
 // networkAttempt — один разбор облачным способом вместе с причиной отказа.
@@ -515,6 +572,12 @@ func (a *App) networkAttemptWithPrompt(ctx context.Context, audio, prompt string
 	began := time.Now()
 	text, err := channelText(ctx, channel, audio, prompt)
 	passed := time.Since(began).Milliseconds()
+	if speech.IsSilent(err) {
+		// Запись не ушла в сервис: в ней нет речи (#8550). Это не отказ связи
+		// и не повод для автоповтора — повторять нечего.
+		a.sessionLog("speech-silence", fmt.Sprintf("chosen=%s elapsed_ms=%d", channel.Name(), passed))
+		return Recognition{}, errSpeechSilent, true
+	}
 	if err != nil {
 		// Ответ сервиса в журнал, а не ключ: по нему видно, чего именно он не
 		// принял, — и он же остаётся единственным следом отказа. Без причины
@@ -579,6 +642,13 @@ func (a *App) cloudSpeech(ctx context.Context, session *speechSession) error {
 	began := time.Now()
 	text, err := session.cloud.Text(ctx, path)
 	passed := time.Since(began).Milliseconds()
+	if speech.IsSilent(err) {
+		// Тишину не разбирали вовсе (speech.CheckSilence): это не отказ, а
+		// пустой итог — с той же причиной, что у телефона («Тишина — нечего
+		// вставлять»). В историю — строка молчания, без ошибки.
+		a.sessionLog("speech-silence", fmt.Sprintf("chosen=%s elapsed_ms=%d", session.cloud.Name(), passed))
+		return errSpeechSilent
+	}
 	if err != nil || strings.TrimSpace(text) == "" {
 		// Подмены местной моделью здесь больше нет: человек выбрал облако, и
 		// разбирать сказанное чужой моделью значило бы обойти его выбор молча.

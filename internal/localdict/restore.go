@@ -1,7 +1,6 @@
 package localdict
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -530,7 +529,7 @@ func (a *App) transcribeRestored(audio string) (string, error) {
 	if _, err := os.Stat(audio); err != nil {
 		return "", fmt.Errorf("%w: %v", errAudioNotFound, err)
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Minute)
+	ctx, cancel := recognitionDeadline(a.ctx, audio)
 	defer cancel()
 	result, err := a.TranscribeFile(ctx, audio)
 	if err != nil {

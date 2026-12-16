@@ -44,9 +44,6 @@ import (
 // запись всё это время лежит на диске и никуда не денется.
 var retryDelays = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute, 2 * time.Hour}
 
-// retryTimeout — срок на один ручной разбор по просьбе из окна.
-const retryTimeout = 2 * time.Minute
-
 // failedDestination — строка истории, у которой звук есть, а текста нет. Поле
 // остаётся ради старого окна: оно ищет кнопку повтора по этому значению.
 const failedDestination = "failed"
@@ -415,6 +412,11 @@ func (a *App) attemptRetry(ctx context.Context, path string, manual bool) (strin
 	if path == "" {
 		return "", errors.New("у строки нет звука")
 	}
+	// Повтор — тот же разбор записи: срок связи и ответа берётся по её же
+	// правилам, а не из срока службы (решение владельца 16.12). Это закрывает
+	// и ручной «Повторить», и очередь /history/retry-failed.
+	ctx, cancel := recognitionDeadline(ctx, path)
+	defer cancel()
 	// Сперва проверка облака: без сети попытку тратить незачем. Срок следующей
 	// попытки при этом не растёт — сеть вернётся, и мы просто спросим снова.
 	if !manual && !a.probeCloud(ctx) {
@@ -669,19 +671,23 @@ func (a *App) retryRoute(mux *http.ServeMux, respond func(http.ResponseWriter)) 
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
-		// Разбор с повторами дольше общего срока ответа сервера (10 с).
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(retryTimeout + 30*time.Second))
 		path, err := a.retryAudioAllowed(data.Audio)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(a.ctx, retryTimeout)
+		// Срок ответа сервера обязан быть больше срока разбора этой записи,
+		// иначе окно увидит обрыв соединения вместо понятной причины.
+		wait := speech.WaitForPath(path, speech.CloudWait)
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait + 30*time.Second))
+		ctx, cancel := recognitionDeadline(a.ctx, path)
 		text, err := a.attemptRetry(ctx, path, true)
 		cancel()
 		a.sessionLog("speech-retry-manual", fmt.Sprintf("ok=%t words=%d", err == nil && text != "", len(strings.Fields(text))))
 		if err != nil || strings.TrimSpace(text) == "" {
 			_, full := cloudTrouble(err)
+			// Ручной повтор ушёл в error — плашка не должна остаться в processing.
+			a.finishRetryWithError(full)
 			http.Error(w, full+" Попробуйте ещё раз чуть позже.", http.StatusBadGateway)
 			return
 		}

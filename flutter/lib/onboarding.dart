@@ -16,8 +16,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'core.dart';
 import 'dictation.dart';
 import 'dictation_ui.dart';
+import 'service_detail.dart';
 
 /// Как открыть внешнюю ссылку. В проверке подменяется, чтобы настоящий
 /// браузер не поднимался и было видно, какой именно адрес окно показало.
@@ -48,7 +50,8 @@ class ProviderCheck {
     kind: raw['kind'] as String? ?? '',
     note: raw['note'] as String? ?? '',
     detail: raw['detail'] as String? ?? '',
-    proxy: raw['proxy'] == true,
+    // Служба Windows шлёт bool, мост телефона — строкой "true": понимаем оба.
+    proxy: raw['proxy'] == true || raw['proxy'] == 'true',
   );
 
   final bool ok;
@@ -66,9 +69,15 @@ class OnboardingPage extends StatefulWidget {
     required this.config,
     required this.initialHotkey,
     required this.onDone,
+    this.core,
   });
 
   final DictationClient client;
+
+  /// Ядро настроек. На Windows первый запуск ведёт служба диктовки, и ядро не
+  /// зовётся (installProvider отвечает null); на телефоне службы нет, и проверка
+  /// с сохранением идут через ядро — правило «что значит 403» остаётся в Go.
+  final DictationCore? core;
 
   /// Настройки записи: при завершении они уходят в /config целиком.
   final Map<String, dynamic> config;
@@ -170,6 +179,8 @@ class _OnboardingPageState extends State<OnboardingPage> {
       result = null;
     });
     try {
+      final byCore = await _throughCore(checked: checked);
+      if (byCore) return;
       final answer = await widget.client.request('/provider/check', {
         'speech': path,
         if (path == 'api') 'url': url.text.trim(),
@@ -196,6 +207,41 @@ class _OnboardingPageState extends State<OnboardingPage> {
     } finally {
       if (mounted) setState(() => busy = false);
     }
+  }
+
+  /// Проверить и сохранить через ядро, если первый запуск здесь ведёт оно.
+  ///
+  /// true — работу сделало ядро, дальше идти не нужно. На Windows ядро
+  /// отвечает null, и окно идёт прежним путём — службой.
+  Future<bool> _throughCore({required String checked}) async {
+    final mine = widget.core;
+    if (mine == null) return false;
+    final answer = await mine.installProvider(
+      ProviderRequest(
+        speech: path,
+        url: path == 'api' ? url.text.trim() : '',
+        model: path == 'api' ? model.text.trim() : '',
+        key: key.text.trim(),
+      ),
+    );
+    if (answer == null || !mounted) return false;
+    if (answer.detail.isNotEmpty) debugPrint('[prepare] ${answer.detail}');
+    setState(() {
+      result = ProviderCheck(
+        ok: answer.ok,
+        kind: answer.kind,
+        note: answer.note,
+        detail: answer.detail,
+        proxy: answer.proxy,
+      );
+    });
+    if (!answer.ok) {
+      _checkedValue = '';
+      return true;
+    }
+    _checkedValue = checked;
+    setState(() => done = true);
+    return true;
   }
 
   /// Сохранить проверенного провайдера — без «Далее» и второго экрана.
@@ -402,43 +448,75 @@ class _OnboardingPageState extends State<OnboardingPage> {
     );
   }
 
+  /// Настоящая причина отказа из тела ответа сервиса — под строкой состояния.
+  ///
+  /// Наши слова в строке говорят, что делать; это — почему сервис отказал
+  /// (Atlas #8539, дополнение по журналу роутера). Пусто — показывать нечего:
+  /// сервис не ответил или тела не прислал.
+  Widget? _serviceDetail(LineTokens tokens) {
+    if (result == null || result!.ok) return null;
+    final line = serviceDetailLine(result!.detail);
+    if (line.isEmpty) return null;
+    return Padding(
+      key: const Key('onboarding-detail'),
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        line,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: lineText(size: 12, color: tokens.muted),
+      ),
+    );
+  }
+
   /// Одна строка состояния: без плашек с техническими текстами.
   Widget _status(LineTokens tokens) {
     final tone = _statusTone;
     return Semantics(
       liveRegion: true,
-      child: Container(
-        width: double.infinity,
-        key: const Key('onboarding-status'),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        decoration: BoxDecoration(
-          color: tokens.tone(tone).withValues(alpha: .10),
-          borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
-          border: Border.all(color: tokens.tone(tone).withValues(alpha: .45)),
-        ),
-        child: Row(
-          children: <Widget>[
-            Icon(
-              done ? Icons.check_circle_rounded : Icons.info_outline_rounded,
-              size: 18,
-              color: tokens.tone(tone),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                _statusLine,
-                key: const Key('onboarding-status-text'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: lineText(
-                  size: 14,
-                  weight: FontWeight.w500,
-                  color: tokens.ink,
-                ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _statusRow(tokens, tone),
+          if (_serviceDetail(tokens) case final detail?) detail,
+        ],
+      ),
+    );
+  }
+
+  Widget _statusRow(LineTokens tokens, LineTone tone) {
+    return Container(
+      width: double.infinity,
+      key: const Key('onboarding-status'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: tokens.tone(tone).withValues(alpha: .10),
+        borderRadius: BorderRadius.circular(LineTokens.fieldRadius),
+        border: Border.all(color: tokens.tone(tone).withValues(alpha: .45)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            done ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+            size: 18,
+            color: tokens.tone(tone),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _statusLine,
+              key: const Key('onboarding-status-text'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: lineText(
+                size: 14,
+                weight: FontWeight.w500,
+                color: tokens.ink,
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

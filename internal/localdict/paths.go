@@ -7,30 +7,17 @@ import (
 	"strings"
 
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/appdirs"
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/dicthistory"
 )
 
-// recordingLimit bounds how many session files are kept. The newest ones stay;
-// the audio itself is what makes a failed recognition recoverable.
-const recordingLimit = 200
+// Пределы истории и записей — в dicthistory: они нужны и чтению истории окна.
+const (
+	recordingLimit = dicthistory.RecordingLimit
+	historyLimit   = dicthistory.HistoryLimit
+)
 
-// historyLimit bounds the history. The file is rewritten after every session, so
-// it must not grow forever. Один предел на всех: прежде одно место резало до
-// двухсот, другое до ста, и история выходила разной длины в зависимости от
-// того, кто её записал.
-const historyLimit = 100
+func trimHistory(history []Entry) []Entry { return dicthistory.Trim(history) }
 
-func trimHistory(history []Entry) []Entry {
-	if len(history) <= historyLimit {
-		return history
-	}
-	return history[:historyLimit]
-}
-
-// Settings live outside the user's profile. A cleanup tool that empties
-// %LOCALAPPDATA% took the hotkey, the providers with their protected keys and
-// the whole history with it; preferences are small and must survive that.
-// The session audio stays in the profile, where large per-user files belong, and
-// the endpoint stays there too: it is per-user state, not a preference.
 func SettingsDir() string {
 	return appdirs.SettingsDir()
 }

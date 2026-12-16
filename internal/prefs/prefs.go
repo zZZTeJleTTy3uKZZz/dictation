@@ -495,6 +495,10 @@ type Voice struct {
 	// никто не диктует, а распознавателю пустое поле означает «угадывай сам»,
 	// и короткая фраза уезжает в английский.
 	SpeechLanguage string `json:"speech_language"`
+	// ProviderSaved — the phone's mark that the provider passed a real check:
+	// "on", "off" or empty (installs from before the mark). A config link
+	// fills the address before any check, so the address alone is not enough.
+	ProviderSaved string `json:"provider_saved,omitempty"`
 	// Keep — сколько дней держать звук заметок.
 	//
 	// Ноль — держать всегда. Звук нужен, пока текст не проверен; дальше он
@@ -535,6 +539,7 @@ func LoadVoice(path string) *Voice {
 		// значения способа остаются как были, а новое берёт умолчание.
 		SpeechLanguage string `json:"speech_language"`
 		Keep           int    `json:"keep_days"`
+		ProviderSaved  string `json:"provider_saved"`
 	}
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		// Испорченный файл — не повод лишить человека диктофона: настройки он
@@ -553,6 +558,7 @@ func LoadVoice(path string) *Voice {
 	made.SpeechModel = stored.SpeechModel
 	made.SpeechLanguage = stored.SpeechLanguage
 	made.Keep = stored.Keep
+	made.ProviderSaved = stored.ProviderSaved
 	return made
 }
 

@@ -2,7 +2,6 @@ package localdict
 
 import (
 	"encoding/binary"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/dicthistory"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/opusrec"
 )
 
@@ -28,58 +28,10 @@ const (
 	statusAutostop     = "autostop"
 )
 
-// normalizeHistory приводит записи, написанные прежними версиями, к нынешнему
-// виду: у старых нет id и status, и окно показало бы их сломанными.
-//
-// Статусы старых веток тоже читаются: unsent (ждала повтора) становится
-// retrying, failed — error. Оборванный разбор (transcribing) разбирает
-// restoreUnsent: ему нужен выбранный способ распознавания.
-func normalizeHistory(history []Entry) []Entry {
-	for index := range history {
-		entry := &history[index]
-		switch entry.Status {
-		case "":
-			entry.Status = statusDone
-		case "unsent":
-			entry.Status = statusRetrying
-			if entry.NextRetryAt.IsZero() {
-				entry.NextRetryAt = time.Now()
-			}
-		case "failed":
-			entry.Status = statusError
-			entry.NextRetryAt = time.Time{}
-			if entry.Error == "" {
-				entry.Error = "фраза не распознана"
-			}
-		}
-		if entry.ID == "" {
-			if entry.At.IsZero() {
-				entry.ID = fmt.Sprintf("entry-%d", index)
-			} else {
-				entry.ID = entry.At.Format("20060102-150405")
-			}
-		}
-		// Прежнее восстановление помечало себя только destination: поле
-		// recovered появилось позже, и старые записи надо прочитать так же.
-		if entry.Destination == "restored" {
-			entry.Recovered = true
-		}
-		if entry.Seconds < 0 {
-			entry.Seconds = 0
-		}
-	}
-	return history
-}
-
 // entryID — устойчивое имя записи по файлу звука: имя файла без расширения.
 // Оно же имя сессии в журнале (20261111-193914), поэтому запись, звук и журнал
 // находят друг друга.
-func entryID(audio string, at time.Time) string {
-	if audio != "" {
-		return strings.TrimSuffix(filepath.Base(audio), filepath.Ext(audio))
-	}
-	return at.Format("20060102-150405")
-}
+func entryID(audio string, at time.Time) string { return dicthistory.MakeID(audio, at) }
 
 // journalStatus переводит итог разговора в статус журнала.
 //

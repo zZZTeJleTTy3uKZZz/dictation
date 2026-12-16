@@ -42,8 +42,37 @@ const (
 	KindNetwork    = "network"
 	KindBusy       = "busy"
 	KindServer     = "server"
-	KindRefused    = "refused"
+	// KindModel — модель недоступна для этого ключа (403 gate_forbidden,
+	// 400/404 «model … not found»). Отдельный вид, а не «blocked»: прокси тут
+	// ни при чём, лечится выбором модели, и совет человеку другой.
+	KindModel   = "model"
+	KindRefused = "refused"
 )
+
+// connection — куда и чем идёт пробный запрос: адрес, модель и строка выхода.
+type connection struct {
+	BaseURL string
+	Model   string
+	Proxy   string
+}
+
+// asConnection — то же из записи провайдера ядра, приведённое к виду запроса.
+//
+// Адрес приводится ядром (хвост /audio/transcriptions отрезается); модель и
+// строка выхода — как есть. Отсутствие модели здесь не отказ записи: проверке
+// хватает адреса, и запрос уйдёт без модели, как у службы.
+func asConnection(provider conn.Provider) connection {
+	base, err := conn.NormalizeBaseURL(provider.BaseURL)
+	if err != nil {
+		// Негодный адрес — пусто: checkConnection назовёт это отказом.
+		return connection{}
+	}
+	return connection{
+		BaseURL: base,
+		Model:   strings.TrimSpace(provider.Model),
+		Proxy:   strings.TrimSpace(provider.Proxy),
+	}
+}
 
 // checkTimeout — сколько ждём ответа на проверку. Настоящая запись разбирается
 // минутами, а «ты здесь?» должен отвечать за секунды: иначе человек решит, что
@@ -126,7 +155,30 @@ func Check(ctx context.Context, req CheckRequest) CheckResult {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return refused(ctxErr)
 	}
+	// Модель проверяется раньше ядра: выпущенное ядро (v0.1.1) относит 403 без
+	// слова о ключе к «недоступно из этой сети», а 404 «нет такой модели» — к
+	// «непонятному ответу». Обе подсказки уводят человека не туда (Atlas #8539).
+	var failed *speech.Error
+	if errors.As(refusal, &failed) {
+		if name, denied := modelDenied(failed.Status, []byte(failed.Detail)); denied {
+			result := resultModel(name)
+			result.Detail = ServiceDetail(refusal)
+			return result
+		}
+	}
 	return resultFor(refusal)
+}
+
+// resultModel — итог «модель недоступна для этого ключа».
+//
+// Прокси не предлагается: из этой сети ничего не изменится, а совет выбрать
+// модель из списка провайдера говорит, что делать.
+func resultModel(name string) CheckResult {
+	verdict := modelVerdict(name)
+	return CheckResult{
+		Kind: KindModel,
+		Note: joinSentences(verdict.Reason, verdict.Advice),
+	}
 }
 
 // checkProvider — пробный запрос так же, как его делает диктовка: формой на
@@ -147,9 +199,16 @@ func Check(ctx context.Context, req CheckRequest) CheckResult {
 // коду ответа нужен потому, что ядро сводит 5xx и срыв сети в одну
 // «недоступность», а окну их объяснять надо по-разному (resultFor).
 func checkProvider(ctx context.Context, provider conn.Provider, key, language string) (bool, error) {
-	normalized, err := provider.Normalize()
-	if err != nil {
-		return false, fmt.Errorf("проверка не отправлена: %w", err)
+	return checkConnection(ctx, asConnection(provider), key, language)
+}
+
+// checkConnection — пробный запрос к уже приведённому адресу.
+//
+// Отделено от checkProvider (ER-02): проверке нужен результат, а проверкам —
+// отказ целиком, чтобы видеть HTTP-код и тело ответа. Запрос один и тот же.
+func checkConnection(ctx context.Context, normalized connection, key, language string) (bool, error) {
+	if normalized.BaseURL == "" {
+		return false, errors.New("проверка не отправлена: нужен адрес сервиса")
 	}
 	if strings.TrimSpace(key) == "" {
 		// Пустой ключ в запрос не уходит вовсе: без него сервис ответил бы 401,
@@ -184,11 +243,17 @@ func checkProvider(ctx context.Context, provider conn.Provider, key, language st
 //
 // Код ядра переводится в вид окна, текст берётся из Verdict как есть: совет
 // человеку у одного и того же отказа должен звучать одинаково у окна, у CLI и в
-// строке истории.
+// строке истории. Причина из тела ответа сервиса едет рядом — полем Detail
+// (ServiceDetail): наши слова объясняют, что это значит, тело — почему.
 func result(verdict speech.Verdict) CheckResult {
 	if verdict.OK() {
 		return CheckResult{OK: true, Kind: KindOK, Note: verdict.Reason}
 	}
+	return resultOf(verdict, nil)
+}
+
+// resultOf — слова ядра и настоящая причина из отказа сервиса.
+func resultOf(verdict speech.Verdict, cause error) CheckResult {
 	kind, proxy := kindOf(verdict.Code)
 	note := verdict.Reason
 	if verdict.Advice != "" {
@@ -199,7 +264,7 @@ func result(verdict speech.Verdict) CheckResult {
 		// слова, и они понятнее общего «не удалось».
 		note = VerdictOf(verdict.Code).Reason
 	}
-	return CheckResult{Kind: kind, Note: note, Proxy: proxy}
+	return CheckResult{Kind: kind, Note: note, Proxy: proxy, Detail: ServiceDetail(cause)}
 }
 
 // resultFor — итог по отказу ядра, а не по одному коду.
@@ -217,13 +282,9 @@ func resultFor(err error) CheckResult {
 	var failed *speech.Error
 	if errors.As(err, &failed) && failed.Status >= 500 {
 		note := joinSentences("сервис ответил ошибкой", "Повторите позже: прокси на 5xx не поможет.")
-		detail := failed.Detail
-		if detail == "" {
-			detail = failed.Msg
-		}
-		return CheckResult{Kind: KindServer, Note: note, Detail: detail}
+		return CheckResult{Kind: KindServer, Note: note, Detail: ServiceDetail(err)}
 	}
-	return result(speech.Classify(err, nil))
+	return resultOf(speech.Classify(err, nil), err)
 }
 
 // kindOf — вид окна и совет про прокси по коду ядра.
@@ -237,6 +298,8 @@ func kindOf(code speech.Code) (kind string, proxy bool) {
 		return KindInvalidKey, false
 	case speech.CodeRegionBlocked:
 		return KindBlocked, true
+	case modelForbidden:
+		return KindModel, false
 	case speech.CodeRateLimited:
 		return KindBusy, false
 	case speech.CodeTimeout:

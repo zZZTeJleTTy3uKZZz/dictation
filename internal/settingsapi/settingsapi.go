@@ -13,13 +13,12 @@ package settingsapi
 import (
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
-	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/hotkey"
-	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/localdict"
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/hotkeyparse"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/prefs"
-	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/recorder"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/sources"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/speech"
 )
@@ -92,6 +91,8 @@ type View struct {
 	// SpeechKeySet — ключ задан или нет. Сам ключ наружу не отдаём: окну он не
 	// нужен, а в журналах и снимках экрана ему тем более не место.
 	SpeechKeySet bool `json:"speech_key_set"`
+	// ProviderSaved — «on» / «off» / empty: see prefs.Voice.ProviderSaved.
+	ProviderSaved string `json:"provider_saved"`
 	// GroqKeySet и GroqKeyNote — то же про ключ Groq, только лежит он не здесь,
 	// а защищённым в настройках диктовки (providers.json). Окну нужно знать не
 	// ключ, а задан ли он: иначе человек вписывал бы рабочий ключ второй раз.
@@ -152,6 +153,8 @@ func Read() View {
 		SpeechModel:  voice.SpeechModel,
 		SpeechKeySet: speech.KeyForURL(speech.ProvidersPath(), voice.SpeechURL).Set(),
 
+		ProviderSaved: voice.ProviderSaved,
+
 		SpeechLanguage: voice.SpeechLanguage,
 		GroqKeySet:     speech.GroqKey(speech.ProvidersPath()).Set(),
 		GroqKeyNote:    groqKeyNote(),
@@ -178,7 +181,7 @@ func groqModel() string {
 	// То же умолчание, что у службы: модель Groq, ради которой диктовка и
 	// заведена. Показывать здесь другое имя значило бы обещать не ту модель,
 	// которой идёт разбор.
-	return localdict.DefaultSpeechModel
+	return speech.GroqModel
 }
 
 // groqRegistered — что записано про Groq в providers.json: адрес и модель.
@@ -210,6 +213,11 @@ func groqKeyNote() string {
 // Местные модели из диктовки выведены (speech.ForDictation): работать ими можно
 // и дальше — на странице моделей и в сравнении движков, — но в диктовке они не
 // участвуют, и причина видна человеку в списке способов.
+// SpeechSet — тот же набор способов, что у окна и службы. Наружу — потому что
+// ядро телефона (mobile) обязано расшифровывать тем же выбранным способом, а
+// не своим списком: две копии «чем разбирать» разошлись бы на первой правке.
+func SpeechSet(voice *prefs.Voice) *speech.Set { return speechSet(voice) }
+
 func speechSet(voice *prefs.Voice) *speech.Set {
 	return speech.NewSet(
 		speech.NewGroq("", voice.SpeechLanguage),
@@ -224,9 +232,9 @@ func speechSet(voice *prefs.Voice) *speech.Set {
 // Своё сочетание остаётся в списке, даже если его нет среди подсказок: иначе
 // окно показывало бы пустой выбор вместо работающей настройки.
 func hotkeyChoices(chosen string) []Choice {
-	found := make([]Choice, 0, len(hotkey.Suggestions())+1)
+	found := make([]Choice, 0, len(hotkeyparse.Suggestions())+1)
 	known := false
-	for _, one := range hotkey.Suggestions() {
+	for _, one := range hotkeyparse.Suggestions() {
 		if one == chosen {
 			known = true
 		}
@@ -239,7 +247,7 @@ func hotkeyChoices(chosen string) []Choice {
 }
 
 func hotkeyNote(chosen string) string {
-	combo, err := hotkey.Parse(chosen)
+	combo, err := hotkeyparse.Parse(chosen)
 	if err != nil {
 		return "сочетание непонятно: " + err.Error()
 	}
@@ -349,7 +357,7 @@ func Apply(action, value string) error {
 	case "hotkey":
 		// Сочетание проверяем здесь: непонятное или занятое нельзя записать в
 		// настройки — человек нажимал бы и недоумевал, почему ничего нет.
-		if _, err := hotkey.Parse(value); err != nil {
+		if _, err := hotkeyparse.Parse(value); err != nil {
 			return err
 		}
 		return changeVoice(func(v *prefs.Voice) { v.Hotkey = value })
@@ -406,6 +414,12 @@ func Apply(action, value string) error {
 			return nil
 		}
 		return changeVoice(func(v *prefs.Voice) { v.SpeechKey = "" })
+	case "provider-saved":
+		mark := strings.TrimSpace(value)
+		if mark != "on" && mark != "off" {
+			return fmt.Errorf("нужно «on» или «off»")
+		}
+		return changeVoice(func(v *prefs.Voice) { v.ProviderSaved = mark })
 	case "speech-model":
 		return changeVoice(func(v *prefs.Voice) { v.SpeechModel = strings.TrimSpace(value) })
 	case "speech-language":
@@ -526,8 +540,42 @@ func telemostNote(list *sources.Sources) string {
 	return strings.Join(found, "; ")
 }
 
+// Monitor — экран машины, каким его назовёт владелец (recorder).
+type Monitor struct {
+	Width, Height int32
+}
+
+// screens — экраны машины, как их видит служба.
+//
+// Спрашивать Windows умеет recorder, а он только Windows-пакет: у телефона
+// экранов для записи нет вовсе. Поэтому окно не зовёт систему само — список
+// кладёт тот, кто знает, и делает это служба при запуске (localdict.Install).
+// Не положили — «экран один»: обмануть человека, написав про второй экран,
+// которого нет, хуже, чем промолчать.
+// screensDefault — та же пустышка, чтобы можно было отличить «хуки не встали»
+// от «встали, но экран на машине один»: сторож в cmd/core ловит первое.
+var screensDefault = func() []Monitor { return nil }
+
+var screens = screensDefault
+
+// SetScreens — служба говорит, какие у машины экраны. Зовётся один раз, до
+// первой просьбы окна; окно только читает то, что сказали.
+func SetScreens(how func() []Monitor) {
+	if how != nil {
+		screens = how
+	}
+}
+
+// ScreensInstalled — экраны машины кто-то называет, а не пустышка по умолчанию.
+//
+// Это признак «программа связала ядро со службой», а не «у машины два экрана».
+// Окно его не спрашивает: о нём знает только сторож забытого вызова.
+func ScreensInstalled() bool {
+	return reflect.ValueOf(screens).Pointer() != reflect.ValueOf(screensDefault).Pointer()
+}
+
 func screensNote() string {
-	monitors := recorder.Monitors()
+	monitors := screens()
 	if len(monitors) < 2 {
 		return "экран один — писать можно только его"
 	}
@@ -536,7 +584,7 @@ func screensNote() string {
 
 func screenChoices() []Choice {
 	found := []Choice{{Key: "all", Title: "все экраны"}}
-	for index, monitor := range recorder.Monitors() {
+	for index, monitor := range screens() {
 		found = append(found, Choice{
 			Key:   fmt.Sprint(index + 1),
 			Title: fmt.Sprintf("экран %d", index+1),

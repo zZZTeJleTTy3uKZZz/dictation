@@ -6,14 +6,14 @@
 package settingsapi
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
-	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/localdict"
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/appdirs"
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/dicthistory"
 )
 
 // HistoryView — одна строка истории, как её показывает окно.
@@ -31,21 +31,13 @@ type HistoryView struct {
 }
 
 // History — история диктовки, свежие впереди.
+//
+// Чтение — в dicthistory: тот же history.json читает и ядро телефона, и второе
+// чтение здесь значило бы две копии разбора файла.
 func History(limit int) ([]HistoryView, error) {
-	path := filepath.Join(localdict.SettingsDir(), "history.json")
-	raw, err := os.ReadFile(path)
+	entries, err := dicthistory.Read(filepath.Join(appdirs.SettingsDir(), "history.json"), limit)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return []HistoryView{}, nil
-		}
 		return nil, err
-	}
-	var entries []localdict.Entry
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, fmt.Errorf("история диктовки не читается: %w", err)
-	}
-	if limit > 0 && len(entries) > limit {
-		entries = entries[:limit]
 	}
 	shown := make([]HistoryView, 0, len(entries))
 	for _, entry := range entries {
@@ -54,7 +46,7 @@ func History(limit int) ([]HistoryView, error) {
 	return shown, nil
 }
 
-func showHistory(entry localdict.Entry) HistoryView {
+func showHistory(entry dicthistory.Entry) HistoryView {
 	status := "распознано"
 	switch entry.Destination {
 	case "failed":
@@ -99,5 +91,34 @@ func RetryHistory(audio string) error {
 	if strings.TrimSpace(audio) == "" {
 		return fmt.Errorf("у записи нет звука")
 	}
-	return localdict.RetryRecording(context.Background(), audio)
+	return retry(audio)
+}
+
+// retry — кто умеет повторить разбор.
+//
+// Разбор идёт в службе диктовки: у неё ключи, модель и буфер обмена. Но служба
+// живёт только на Windows, а окно настроек одно на все системы. Поэтому окно не
+// зовёт её само: умение кладёт владелец службы (localdict при сборке программы),
+// а неположенное отвечает словами — кнопка «Отправить ещё раз» должна сказать,
+// что за неё некому взяться, а не промолчать.
+//
+// retryDefault — пустышка по умолчанию: по ней RetryInstalled отличает
+// «никто не связал» от «связали, а повторить всё равно не вышло».
+var retryDefault = func(string) error {
+	return fmt.Errorf("повтор разбора на этой системе делает ядро телефона, а не служба Windows")
+}
+
+var retry = retryDefault
+
+// SetRetry — служба говорит, как повторить разбор (localdict.AdaptStartup).
+func SetRetry(how func(string) error) {
+	if how != nil {
+		retry = how
+	}
+}
+
+// RetryInstalled — повтор разбора кто-то умеет, а не пустышка по умолчанию.
+// Признак «программа связала ядро со службой»; окно о нём не спрашивает.
+func RetryInstalled() bool {
+	return reflect.ValueOf(retry).Pointer() != reflect.ValueOf(retryDefault).Pointer()
 }

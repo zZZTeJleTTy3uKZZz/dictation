@@ -262,7 +262,7 @@ func (s *Store) Forget(id string) error {
 
 // read — собрать историю: последняя строка про заметку главнее прежних.
 func (s *Store) read() (map[string]Note, error) {
-	raw, err := os.ReadFile(s.path)
+	raw, err := readShared(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]Note{}, nil
@@ -354,4 +354,26 @@ func NewID(at time.Time) string {
 		at = time.Now()
 	}
 	return at.Format("20060102-150405.000")
+}
+
+// readShared — прочитать файл, который может в это же время переписывать
+// другой процесс.
+//
+// До 12.2026 встречи разбирал отдельный экран (meetdigest-ui.exe), а не это
+// ядро, и в зоне обновления Windows файл на мгновение исчезал между unlink и
+// replace. Тогда os.ReadFile давал «нет файла», и пустая история была бы
+// правдой на один взгляд — но человек видел бы её как «заметки пропали».
+// Повтор берёт тот же файл, если он вернулся.
+func readShared(path string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err == nil || !os.IsNotExist(err) {
+		return raw, err
+	}
+	for try := 0; try < 3; try++ {
+		time.Sleep(50 * time.Millisecond)
+		if raw, err = os.ReadFile(path); err == nil || !os.IsNotExist(err) {
+			return raw, err
+		}
+	}
+	return raw, err
 }

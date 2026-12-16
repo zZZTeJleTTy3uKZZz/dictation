@@ -1,3 +1,5 @@
+//go:build windows
+
 // Package recorder — запись встречи в два канала: слева я, справа собеседники.
 //
 // Порт meetdigest_watcher/recorder.py.
@@ -23,7 +25,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/audioenc"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/hidden"
 	"log/slog"
 	"os"
@@ -67,7 +68,8 @@ type track struct {
 	device   *malgo.Device
 	// encoder пишет дорожку сжатой по ходу встречи. Пока он есть, WAV на диск
 	// не ложится: час разговора это 691 МБ на дорожку, а в сжатом виде — 9 МБ.
-	encoder *audioenc.Encoder
+	// Тип кодировщика — в encoder_windows.go: он из audioenc, а тот только Windows.
+	encoder *encoder
 }
 
 // toMono сводит стерео в моно.
@@ -182,8 +184,7 @@ func (r *Recorder) openTrack(kind malgo.DeviceType, path string) (*track, error)
 	// MP3 пишется кадрами: файл растёт с первой секунды, а недописанная копия
 	// разворачивается в звук без ошибок. Диктовка остаётся на AAC: ей файл
 	// нужен целиком, и ломать её незачем.
-	encoder, encoderErr := audioenc.StartWithCodec(audioenc.Helper(), filepath.Dir(path),
-		filepath.Base(stem), int(one.rate), TrackBitrate, audioenc.CodecMP3)
+	encoder, encoderErr := startEncoder(filepath.Dir(path), filepath.Base(stem), int(one.rate))
 	if encoderErr != nil {
 		// Отказ кодировщика запись не роняет — но и молчать о нём нельзя.
 		// Встреча запишется несжатой: 691 МБ на час вместо 9. Без этой строки

@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/dictsegment"
 )
 
 // Result — что вернул распознаватель.
@@ -210,6 +212,12 @@ func (s *Set) Text(ctx context.Context, name, path string) (Result, string, erro
 		// Пустой текст — это не успех: в заметке должна остаться причина, иначе
 		// человек увидит пустую строку и решит, что потерял запись.
 		return Result{By: channel.Name()}, note, fmt.Errorf("%s не разобрал речь", channel.Title())
+	}
+	if dictsegment.WhisperHallucination(text) {
+		// Whisper на тишине и шуме выдумывает подписи субтитров («Продолжение
+		// следует...» — эмулятор телефона, #8550). Слов человек не говорил, и
+		// показать их — обман: итог пустой, причина та же, что у тишины.
+		return Result{By: channel.Name()}, note, errSilent
 	}
 	return Result{Text: strings.TrimSpace(text), By: channel.Name()}, note, nil
 }

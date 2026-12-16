@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/aacrecover"
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/dicthistory"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/hotkey"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/prefs"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/speech"
@@ -28,7 +29,7 @@ import (
 	"github.com/zZZTeJleTTy3uKZZz/dictation/third_party/mybits/mediapause"
 )
 
-const Version = "1.13.3"
+const Version = "1.13.6"
 
 // freeOSMemory возвращает память системе. Отдельная переменная, а не прямой
 // вызов: проверка должна видеть, что возврат был, не измеряя память процесса.
@@ -94,37 +95,10 @@ type HotkeyStatus struct {
 // HotkeyStateIMEReleased — освобождено, но применится после входа в Windows.
 const HotkeyStateIMEReleased = "ime-released"
 
-// Entry — одна запись истории.
-//
-// ПОЛЯ ДОБАВЛЯЛИСЬ, А НЕ ЗАМЕНЯЛИСЬ. Старые history.json читаются как есть:
-// пустой id заполняется датой, пустой status — словом done (normalizeHistory).
-// Иначе история, записанная прежней версией, показалась бы окну сломанной.
-type Entry struct {
-	// ID — устойчивое имя записи: имя файла сессии без расширения
-	// (20261111-193914). По нему окно просит удалить или расшифровать заново.
-	ID          string    `json:"id"`
-	At          time.Time `json:"at"`
-	Text        string    `json:"text"`
-	Seconds     float64   `json:"seconds"`
-	Destination string    `json:"destination"`
-	Audio       string    `json:"audio,omitempty"`
-	// Status — done, error, transcribing, retrying или autostop. done — обычная
-	// запись; retrying — ждёт автоповтора (его время в NextRetryAt); transcribing —
-	// разбор идёт прямо сейчас; error — не вышло, причина в Error; autostop —
-	// запись остановлена сама после пяти минут без голоса: без текста это не
-	// ошибка, причина в Error только поясняет остановку. Поля с omitempty:
-	// старые history.json обходятся без них, а у обычной удачной записи лишнего
-	// мусора нет.
-	Status string `json:"status,omitempty"`
-	// Attempts — сколько автопопыток уже израсходовано.
-	Attempts int `json:"attempts,omitempty"`
-	// NextRetryAt — когда пробовать снова. Пусто — не запланировано.
-	NextRetryAt time.Time `json:"next_retry_at,omitempty"`
-	// Error — почему не вышло, коротко и по-русски: строка видна человеку.
-	Error string `json:"error,omitempty"`
-	// Recovered — запись восстановлена после сбоя, а не кончилась как обычно.
-	Recovered bool `json:"recovered"`
-}
+// Entry — строка истории. Живёт в dicthistory: её читает и окно, и телефон,
+// а службы у них нет.
+type Entry = dicthistory.Entry
+
 type State struct {
 	Transcript  string  `json:"transcript"`
 	Destination string  `json:"destination"`
@@ -361,6 +335,12 @@ type App struct {
 }
 
 func NewApp(dir, bin string) *App {
+	// Ядро настроек узнаёт от службы, какие у машины экраны и как повторить
+	// разбор: эти умения есть только у неё (screens.go).
+	// Хуки ядра настроек уже поставлены init-ом этого пакета (screens.go);
+	// вызов ниже бесплатен и держит связь видной в том месте, где служба
+	// заводится.
+	AdaptStartup()
 	ctx, cancel := context.WithCancel(context.Background())
 	media := DataDir()
 	if !samePath(dir, SettingsDir()) {
@@ -404,7 +384,7 @@ func NewApp(dir, bin string) *App {
 	if data, err := os.ReadFile(filepath.Join(dir, "history.json")); err == nil {
 		_ = json.Unmarshal(data, &app.state.History)
 	}
-	app.state.History = normalizeHistory(app.state.History)
+	app.state.History = dicthistory.Normalize(app.state.History)
 	// Когда историю очищали — по этой отметке восстановление понимает, что
 	// записано до неё, и не возвращает очищенное.
 	if data, err := os.ReadFile(filepath.Join(dir, historyStateFile)); err == nil {
@@ -1205,6 +1185,11 @@ func (a *App) recognizePhraseWithPrompt(ctx context.Context, path, prompt string
 	result, err, attempted := a.networkAttemptWithPrompt(ctx, path, prompt)
 	if attempted && err == nil {
 		return result.Text, nil
+	}
+	// Тишина — не отказ связи: её причина своя, и облаком её не подписывают.
+	// Иначе строка вышла бы «облако отказало» на пустом микрофоне (#8550).
+	if errors.Is(err, errSpeechSilent) {
+		return "", errSpeechSilent
 	}
 	// Причина — прямо из отказа, а не из итога «облака»: навык подписи (ключ,
 	// 429, сеть) есть только у отказа, и подпись должна остаться той же, что у

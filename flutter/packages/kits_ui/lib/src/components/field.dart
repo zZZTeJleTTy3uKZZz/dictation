@@ -279,12 +279,18 @@ class _KitsTextFieldState extends State<KitsTextField> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Text(
-              widget.label,
-              style: KitsType.of(
-                context,
-                font: '--ck-font-hint',
-                color: tokens.color('--ck-text-secondary'),
+            // Подпись уступает место, а не выпихивает ряд за край: в узком
+            // окне длинная подпись иначе переполняет ряд
+            // («RenderFlex overflowed by … pixels»).
+            Flexible(
+              child: Text.rich(
+                TextSpan(text: widget.label),
+                style: KitsType.of(
+                  context,
+                  font: '--ck-font-hint',
+                  color: tokens.color('--ck-text-secondary'),
+                ),
+                overflow: TextOverflow.ellipsis,
               ),
             ),
             if (widget.required)

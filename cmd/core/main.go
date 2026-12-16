@@ -17,6 +17,7 @@
 //	meetdigest-core note-forget <id>    → убрать заметку со звуком
 //	meetdigest-core dictate             → диктовка: текст печатается в активное окно
 //	meetdigest-core doctor              → проверить диктовку и починить, что можно
+//	meetdigest-core models [адрес] [ключ] → модели распознавания, которые предлагает сервис
 package main
 
 import (
@@ -28,6 +29,7 @@ import (
 
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/localdict"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/settingsapi"
+	speechmodels "github.com/zZZTeJleTTy3uKZZz/dictation/internal/speech"
 )
 
 // coreVersion — что умеет эта сборка.
@@ -37,9 +39,13 @@ import (
 const coreVersion = "show set folder dictate doctor notes note note-play note-forget"
 
 func main() {
+	// Хвост, который умеет только служба: экраны машины и повтор разбора.
+	// Окно на Flutter спрашивает их у этого процесса, а init localdict уже
+	// сделал связь при загрузке — здесь вызов явный, на случай правки init.
+	localdict.AdaptStartup()
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "нужна команда: show, set, folder, dictate, doctor, "+
-			"notes, note, note-play, note-forget")
+			"notes, note, note-play, note-forget, models")
 		os.Exit(2)
 	}
 
@@ -111,6 +117,21 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "models":
+		// Модели, которые сервис по адресу предлагает распознаванию: подсказка
+		// для поля «Модель» в «Своём провайдере» (Atlas #8539). Правило —
+		// internal/providercfg, дверь — internal/speech (та же, что у
+		// телефона, mobile.Models). Отказа не бывает: пустой список с
+		// причиной, а ручной ввод остаётся.
+		address := ""
+		if len(os.Args) > 2 {
+			address = os.Args[2]
+		}
+		key := ""
+		if len(os.Args) > 3 {
+			key = os.Args[3]
+		}
+		write(speechmodels.ListModels(context.Background(), address, key, ""))
 	case "note-forget":
 		if err := settingsapi.ForgetNote(need("нужен номер заметки")); err != nil {
 			fmt.Fprintln(os.Stderr, err)

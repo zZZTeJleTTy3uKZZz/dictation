@@ -24,11 +24,17 @@ import (
 
 	webview "github.com/jchv/go-webview2"
 
+	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/localdict"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/settingsapi"
 	"github.com/zZZTeJleTTy3uKZZz/dictation/internal/ui"
 )
 
 func main() {
+	// Окно показывает экраны машины и умеет повторять разбор — и то и другое
+	// живёт в службе, а этот процесс её не поднимает. Связь с ядром настроек
+	// кладёт localdict; его init уже сделал это при загрузке, здесь вызов явный,
+	// чтобы связь была видна на месте (и пережила удаление init).
+	localdict.AdaptStartup()
 	kind := flag.String("kind", "settings", "какое окно: settings, notes или ask")
 	title := flag.String("title", "", "название встречи (для плашки)")
 	program := flag.String("program", "", "чем идёт встреча")

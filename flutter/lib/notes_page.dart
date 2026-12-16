@@ -12,7 +12,8 @@ import 'core.dart';
 
 class NotesPage extends StatefulWidget {
   const NotesPage({super.key, required this.core});
-  final Core core;
+  /// Ядро настроек и заметок: на Windows процесс, на телефоне плагин (core.dart).
+  final DictationCore core;
 
   @override
   State<NotesPage> createState() => _NotesPageState();
